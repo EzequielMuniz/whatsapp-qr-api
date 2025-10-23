@@ -1,0 +1,607 @@
+# WhatsApp QR API – Node.js (Baileys)
+
+A production‑ready, self‑hostable API that logs into WhatsApp via **QR code**, sends messages to **individuals and groups**, and **fires webhooks** for incoming events. Includes a tiny HTML dashboard for scanning the QR and sending test messages.
+
+---
+
+## Folder structure
+```
+.
+├─ package.json
+├─ tsconfig.json
+├─ .env              # created by you
+├─ src/
+│  ├─ server.ts
+│  ├─ sessions.ts
+│  ├─ webhook.ts
+│  ├─ dashboard.html
+│  └─ types.ts
+├─ auth/
+│  └─ <sessionId>/   # Baileys auth state (created at runtime)
+└─ Dockerfile
+```
+
+---
+
+## package.json
+```json
+{
+  "name": "whatsapp-qr-api",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "tsx watch src/server.ts",
+    "start": "node dist/server.js",
+    "build": "tsc"
+  },
+  "dependencies": {
+    "@whiskeysockets/baileys": "^6.7.8",
+    "axios": "^1.7.4",
+    "cors": "^2.8.5",
+    "dotenv": "^16.4.5",
+    "express": "^4.19.2",
+    "morgan": "^1.10.0",
+    "qrcode": "^1.5.4"
+  },
+  "devDependencies": {
+    "tsx": "^4.19.1",
+    "typescript": "^5.6.3"
+  }
+}
+```
+
+---
+
+## tsconfig.json
+```json
+{
+  "compilerOptions": {
+    "target": "ES2020",
+    "module": "ESNext",
+    "moduleResolution": "Node",
+    "outDir": "dist",
+    "rootDir": "src",
+    "esModuleInterop": true,
+    "resolveJsonModule": true,
+    "strict": true,
+    "skipLibCheck": true
+  },
+  "include": ["src/**/*"]
+}
+```
+
+---
+
+## src/types.ts
+```ts
+export type WebhookEvent = {
+  type: string;
+  sessionId: string;
+  timestamp: number;
+  payload: any;
+};
+
+export type WebhookConfig = {
+  url: string;
+  secret?: string; // optional HMAC shared secret
+};
+```
+
+---
+
+## src/webhook.ts
+```ts
+import axios from 'axios';
+import crypto from 'crypto';
+import type { WebhookConfig, WebhookEvent } from './types.js';
+
+export async function fireWebhook(cfgs: WebhookConfig[], evt: WebhookEvent) {
+  if (!cfgs.length) return;
+  await Promise.all(
+    cfgs.map(async (cfg) => {
+      const headers: Record<string, string> = {
+        'content-type': 'application/json',
+        'x-whapi-event': evt.type,
+        'x-whapi-session': evt.sessionId,
+      };
+      let body = JSON.stringify(evt);
+      if (cfg.secret) {
+        const hmac = crypto.createHmac('sha256', cfg.secret).update(body).digest('hex');
+        headers['x-whapi-signature'] = hmac;
+      }
+      try {
+        await axios.post(cfg.url, body, { headers, timeout: 10_000 });
+      } catch (e) {
+        // swallow errors; avoid crashing API if webhook consumer is down
+        console.error('[webhook] failed', cfg.url, (e as Error).message);
+      }
+    })
+  );
+}
+```
+
+---
+
+## src/sessions.ts
+```ts
+import makeWASocket, {
+  DisconnectReason,
+  useMultiFileAuthState,
+  fetchLatestBaileysVersion,
+  makeInMemoryStore,
+  jidNormalizedUser,
+  proto,
+} from '@whiskeysockets/baileys';
+import type { Boom } from '@hapi/boom';
+import P from 'pino';
+import path from 'path';
+import fs from 'fs';
+import QRCode from 'qrcode';
+import { fireWebhook } from './webhook.js';
+import type { WebhookConfig } from './types.js';
+
+export type Session = {
+  id: string;
+  qr?: string; // data URL
+  startedAt?: number;
+  connected?: boolean;
+  webhooks: WebhookConfig[];
+  sendTyping?: boolean;
+};
+
+const sessions = new Map<string, Session>();
+
+export function getSession(id: string) {
+  return sessions.get(id);
+}
+
+export function listSessions() {
+  return Array.from(sessions.values()).map((s) => ({
+    id: s.id,
+    connected: !!s.connected,
+    startedAt: s.startedAt,
+    webhooks: s.webhooks.map((w) => ({ url: w.url })),
+  }));
+}
+
+export async function startSession(id: string) {
+  let session = sessions.get(id);
+  if (!session) {
+    session = { id, webhooks: [], sendTyping: true };
+    sessions.set(id, session);
+  }
+  const authDir = path.join('auth', id);
+  fs.mkdirSync(authDir, { recursive: true });
+  const { state, saveCreds } = await useMultiFileAuthState(authDir);
+  const { version } = await fetchLatestBaileysVersion();
+
+  const store = makeInMemoryStore({ logger: P({ level: 'silent' }) });
+
+  const sock = makeWASocket({
+    version,
+    auth: state,
+    printQRInTerminal: false,
+    logger: P({ level: 'warn' }),
+    syncFullHistory: false,
+  });
+
+  store.bind(sock.ev);
+  session.startedAt = Date.now();
+
+  sock.ev.on('creds.update', saveCreds);
+
+  sock.ev.on('connection.update', async (u) => {
+    const { connection, lastDisconnect, qr } = u;
+
+    if (qr) {
+      session!.qr = await QRCode.toDataURL(qr, { margin: 1, width: 256 });
+    }
+
+    if (connection === 'open') {
+      session!.connected = true;
+      session!.qr = undefined;
+      await fireWebhook(session!.webhooks, {
+        type: 'connection_open',
+        sessionId: id,
+        timestamp: Date.now(),
+        payload: { id },
+      });
+    } else if (connection === 'close') {
+      const reason = ((lastDisconnect?.error as Boom)?.output?.statusCode) || 0;
+      session!.connected = false;
+      await fireWebhook(session!.webhooks, {
+        type: 'connection_close',
+        sessionId: id,
+        timestamp: Date.now(),
+        payload: { reason },
+      });
+      // relogin for transient errors
+      if (reason !== DisconnectReason.loggedOut) {
+        setTimeout(() => startSession(id), 2_000);
+      }
+    }
+  });
+
+  // Incoming messages -> webhook
+  sock.ev.on('messages.upsert', async (m) => {
+    const up = m.messages?.[0];
+    if (!up) return;
+    const from = jidNormalizedUser(up.key.remoteJid || '');
+    const text = up.message?.conversation || up.message?.extendedTextMessage?.text ||
+                 up.message?.ephemeralMessage?.message?.extendedTextMessage?.text || '';
+
+    await fireWebhook(session!.webhooks, {
+      type: 'message',
+      sessionId: id,
+      timestamp: Date.now(),
+      payload: {
+        from,
+        pushName: up.pushName,
+        messageId: up.key.id,
+        text,
+        isGroup: from.endsWith('@g.us'),
+        raw: up,
+      },
+    });
+  });
+
+  // Expose simple helpers
+  async function sendText(to: string, text: string) {
+    if (session!.sendTyping) {
+      await sock.presenceSubscribe(to);
+      await sock.sendPresenceUpdate('composing', to);
+    }
+    const res = await sock.sendMessage(to, { text });
+    if (session!.sendTyping) await sock.sendPresenceUpdate('paused', to);
+    return res?.key?.id;
+  }
+
+  async function sendGroupText(groupId: string, text: string) {
+    return sendText(groupId, text);
+  }
+
+  async function listGroups() {
+    const chats = await sock.ws.sendNode({ tag: 'iq', attrs: { to: '@g.us', type: 'get', xmlns: 'w:g2' } });
+    // fallback: use internal store if available
+    const groups = (store?.chats?.all() || []).filter((c: any) => c.id?.endsWith('@g.us'));
+    return groups.map((g: any) => ({ id: g.id, name: g.name }));
+  }
+
+  return { sock, sendText, sendGroupText, listGroups };
+}
+
+export async function logoutSession(id: string) {
+  const authDir = path.join('auth', id);
+  try { fs.rmSync(authDir, { recursive: true, force: true }); } catch {}
+  const s = sessions.get(id);
+  if (s) {
+    s.connected = false;
+    s.qr = undefined;
+  }
+}
+
+export function addWebhook(id: string, cfg: WebhookConfig) {
+  let s = sessions.get(id);
+  if (!s) {
+    s = { id, webhooks: [cfg] };
+    sessions.set(id, s);
+  } else {
+    s.webhooks.push(cfg);
+  }
+}
+
+export function setTyping(id: string, enabled: boolean) {
+  const s = sessions.get(id);
+  if (s) s.sendTyping = enabled;
+}
+```
+
+---
+
+## src/dashboard.html
+```html
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>WhatsApp QR API</title>
+  <style>
+    body { font-family: system-ui, -apple-system, Segoe UI, Roboto, Ubuntu, Cantarell, 'Helvetica Neue', Arial, 'Noto Sans', 'Apple Color Emoji', 'Segoe UI Emoji'; margin: 24px; }
+    .card { border: 1px solid #e5e7eb; border-radius: 12px; padding: 16px; margin-bottom: 16px; }
+    .row { display: flex; gap: 16px; flex-wrap: wrap; }
+    .w { width: 360px; }
+    img { image-rendering: pixelated; }
+    input, button, select { padding: 8px 12px; border-radius: 8px; border: 1px solid #d1d5db; }
+    button { cursor: pointer; }
+    code { background: #f3f4f6; padding: 2px 6px; border-radius: 6px; }
+  </style>
+</head>
+<body>
+  <h1>WhatsApp QR API</h1>
+  <div class="card">
+    <h3>Start / Scan QR</h3>
+    <div class="row">
+      <div class="w">
+        <label>Session ID</label>
+        <input id="sid" placeholder="my-company" value="default" />
+        <button onclick="start()">Start session</button>
+        <p>Scan this QR in WhatsApp ➜ <b>Linked Devices</b>.</p>
+        <div id="qr"></div>
+      </div>
+      <div class="w">
+        <h4>Send test message</h4>
+        <input id="to" placeholder="5511999999999@s.whatsapp.net" style="width:100%" />
+        <input id="msg" placeholder="Hello from API" style="width:100%; margin-top:8px" />
+        <button onclick="send()" style="margin-top:8px">Send</button>
+        <p style="font-size:12px">Tip: for individuals use <code>NUMBER@s.whatsapp.net</code>; for groups use <code>GROUPID@g.us</code>.</p>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    async function start() {
+      const sid = document.getElementById('sid').value;
+      await fetch(`/sessions/${sid}/start`, { method: 'POST' });
+      pullQR();
+    }
+    async function pullQR() {
+      const sid = document.getElementById('sid').value;
+      const r = await fetch(`/sessions/${sid}/qr`);
+      if (r.ok) {
+        const j = await r.json();
+        document.getElementById('qr').innerHTML = j.qr ? `<img src="${j.qr}" width="256" height="256"/>` : '<i>No QR (connected?)</i>';
+        if (j.qr) setTimeout(pullQR, 3000); // refresh until connected
+      }
+    }
+    async function send() {
+      const sid = document.getElementById('sid').value;
+      const to = document.getElementById('to').value;
+      const message = document.getElementById('msg').value;
+      await fetch(`/sessions/${sid}/send`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ to, message }) });
+      alert('Sent (check server logs for id)');
+    }
+  </script>
+</body>
+</html>
+```
+
+---
+
+## src/server.ts
+```ts
+import express from 'express';
+import morgan from 'morgan';
+import cors from 'cors';
+import dotenv from 'dotenv';
+import fs from 'fs';
+import path from 'path';
+import { addWebhook, getSession, listSessions, logoutSession, setTyping, startSession } from './sessions.js';
+
+dotenv.config();
+
+const app = express();
+app.use(cors());
+app.use(express.json({ limit: '1mb' }));
+app.use(morgan('tiny'));
+
+// Static dashboard
+app.get('/', (_req, res) => {
+  const html = fs.readFileSync(path.join(process.cwd(), 'src', 'dashboard.html'), 'utf8');
+  res.setHeader('content-type', 'text/html');
+  res.send(html);
+});
+
+// Health
+app.get('/health', (_req, res) => res.json({ ok: true }));
+
+// Sessions
+app.get('/sessions', (_req, res) => res.json({ sessions: listSessions() }));
+
+app.post('/sessions/:id/start', async (req, res) => {
+  const id = req.params.id;
+  await startSession(id);
+  res.json({ ok: true, id });
+});
+
+app.get('/sessions/:id/qr', (req, res) => {
+  const id = req.params.id;
+  const s = getSession(id);
+  res.json({ qr: s?.qr || null, connected: !!s?.connected });
+});
+
+app.post('/sessions/:id/logout', async (req, res) => {
+  const id = req.params.id;
+  await logoutSession(id);
+  res.json({ ok: true });
+});
+
+app.post('/sessions/:id/typing', (req, res) => {
+  const id = req.params.id; const { enabled } = req.body;
+  setTyping(id, !!enabled);
+  res.json({ ok: true });
+});
+
+// Send DM or Group (by raw JID)
+app.post('/sessions/:id/send', async (req, res) => {
+  const id = req.params.id;
+  const { to, message } = req.body as { to: string; message: string };
+  if (!to || !message) return res.status(400).json({ error: 'to and message are required' });
+  const sess = await startSession(id); // ensures session exists
+  try {
+    const msgId = await sess.sendText(to, message);
+    res.json({ ok: true, messageId: msgId });
+  } catch (e) {
+    res.status(500).json({ error: (e as Error).message });
+  }
+});
+
+// Convenience: explicit group endpoint
+app.post('/sessions/:id/send-group', async (req, res) => {
+  const id = req.params.id;
+  const { groupId, message } = req.body as { groupId: string; message: string };
+  if (!groupId || !message) return res.status(400).json({ error: 'groupId and message are required' });
+  const sess = await startSession(id);
+  try {
+    const msgId = await sess.sendGroupText(groupId, message);
+    res.json({ ok: true, messageId: msgId });
+  } catch (e) {
+    res.status(500).json({ error: (e as Error).message });
+  }
+});
+
+// List known groups (best effort)
+app.get('/sessions/:id/groups', async (req, res) => {
+  const id = req.params.id;
+  const sess = await startSession(id);
+  try {
+    const groups = await sess.listGroups();
+    res.json({ ok: true, groups });
+  } catch (e) {
+    res.status(500).json({ error: (e as Error).message });
+  }
+});
+
+// Webhooks management
+app.post('/sessions/:id/webhooks', (req, res) => {
+  const id = req.params.id;
+  const { url, secret } = req.body as { url: string; secret?: string };
+  if (!url) return res.status(400).json({ error: 'url is required' });
+  addWebhook(id, { url, secret });
+  res.json({ ok: true });
+});
+
+const PORT = process.env.PORT || 3000;
+app.listen(PORT, () => console.log(`WhatsApp QR API listening on :${PORT}`));
+```
+
+---
+
+## .env (example)
+```ini
+PORT=3000
+```
+
+---
+
+## Dockerfile
+```dockerfile
+FROM node:20-alpine
+WORKDIR /app
+COPY package.json package-lock.json* pnpm-lock.yaml* yarn.lock* ./
+RUN npm i --legacy-peer-deps || true
+COPY tsconfig.json ./
+COPY src ./src
+RUN npx tsc
+EXPOSE 3000
+CMD ["node", "dist/server.js"]
+```
+
+---
+
+## How to run locally
+```bash
+# 1) Create project files as above
+npm i
+npm run dev
+# open http://localhost:3000 and scan the QR from WhatsApp > Linked Devices
+```
+
+## How to run with Docker
+```bash
+docker build -t whatsapp-qr-api .
+docker run -it --name wapi -p 3000:3000 -v $PWD/auth:/app/auth whatsapp-qr-api
+```
+
+> The `auth/` volume persists your WhatsApp session even if the container restarts.
+
+---
+
+## REST Endpoints (quick reference)
+
+- `POST /sessions/:id/start` → start (or ensure) a session. Body: empty.
+- `GET  /sessions/:id/qr` → `{ qr: dataUrl | null, connected: boolean }`.
+- `POST /sessions/:id/logout` → deletes local auth state.
+- `POST /sessions/:id/typing` → `{ enabled: boolean }` toggle typing indicators.
+- `POST /sessions/:id/send` → `{ to: "5511999999999@s.whatsapp.net", message: "Hi" }`.
+- `POST /sessions/:id/send-group` → `{ groupId: "123-456@g.us", message: "Hello group" }`.
+- `GET  /sessions/:id/groups` → lists known groups (best‑effort).
+- `POST /sessions/:id/webhooks` → `{ url, secret? }` to register webhook for the session.
+- `GET  /sessions` → list sessions & status.
+
+**JIDs quick tips**
+- Individual: `PHONE@s.whatsapp.net` (e.g., `558399559389@s.whatsapp.net`). Must include country code.
+- Group: `XXXX-YYYY@g.us` (you can fetch via `/groups` or your own roster export).
+
+---
+
+## Webhooks
+- We POST JSON to each registered URL with headers:
+  - `x-whapi-event`: `message | connection_open | connection_close`
+  - `x-whapi-session`: your `sessionId`
+  - `x-whapi-signature`: HMAC(SHA256, secret, body) if you provided a `secret`
+- Payload example (`message`):
+```json
+{
+  "type": "message",
+  "sessionId": "default",
+  "timestamp": 1730000000000,
+  "payload": {
+    "from": "558399999999@s.whatsapp.net",
+    "pushName": "Maria",
+    "messageId": "ABCD...",
+    "text": "Olá!",
+    "isGroup": false,
+    "raw": { "...": "(Baileys message)" }
+  }
+}
+```
+
+---
+
+## Security & Notes
+- **Unofficial API**: This uses the open‑source Baileys library (reverse‑engineered). It may break if WhatsApp changes protocols. For commercial/mission‑critical use, consider Meta’s **WhatsApp Cloud API** (no QR, number hosted by Meta).
+- **Number reputation**: Avoid spam. Add opt‑in, rate‑limit your sends, and respect user privacy.
+- **Persistence**: `auth/<sessionId>` stores login keys. Back it up if you need long‑lived sessions.
+- **Hosting**: Works on any Node‑capable host (Linux VPS, Render, Railway, Docker Swarm, etc.). No Chrome needed.
+- **Limits**: Can’t create groups or invite by link via this minimal API; can be added later with Baileys helpers.
+
+---
+
+## cURL cheatsheet
+```bash
+# Start a session
+curl -X POST http://localhost:3000/sessions/default/start
+
+# Get QR
+curl http://localhost:3000/sessions/default/qr
+
+# Send DM
+curl -X POST http://localhost:3000/sessions/default/send \
+  -H 'content-type: application/json' \
+  -d '{"to":"558399999999@s.whatsapp.net","message":"Oi!"}'
+
+# Send to group
+curl -X POST http://localhost:3000/sessions/default/send-group \
+  -H 'content-type: application/json' \
+  -d '{"groupId":"12345-67890@g.us","message":"Olá, grupo!"}'
+
+# Add webhook
+curl -X POST http://localhost:3000/sessions/default/webhooks \
+  -H 'content-type: application/json' \
+  -d '{"url":"https://example.com/hook","secret":"supersecret"}'
+```
+
+---
+
+## Next steps (optional)
+- Multi‑tenant auth & JWT for admin endpoints.
+- Message templates (variables, buttons, media)
+- Media upload (images/docs/audio) with Baileys `sendMessage({ image: fs.readFileSync(...) })`.
+- WebSocket to push real‑time QR/connection state to the dashboard instead of polling.
+- Rate limiter (e.g., `express-rate-limit`) and send queue.
+
+---
+
+**You’re ready.** Run it, scan the QR, register your webhook, e pronto: mensagens para grupos e pessoas, tudo via uma API simples e intuitiva.
